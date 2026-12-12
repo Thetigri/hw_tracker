@@ -1,40 +1,66 @@
 import re
 from playwright.sync_api import sync_playwright
-from playwright_stealth import stealth_sync
 
-# Lista de proxies de prueba (puedes poner un proxy HTTP gratuito real aquí si quieres probarlo,
-# si falla o está caído, el sistema hará fallback automático a tu IP directa)
+# Compatibilidad con versiones nuevas (v2.0+) y antiguas de playwright-stealth
+try:
+    from playwright_stealth import Stealth
+    USAR_NUEVO_STEALTH = True
+except ImportError:
+    from playwright_stealth import stealth_sync
+    USAR_NUEVO_STEALTH = False
+
+# Lista de proxies de prueba (si fallan, hace fallback automático a tu IP directa)
 PROXIES_PRUEBA = [
-    "http://185.199.229.156:7492",  # Proxy de ejemplo (probablemente caído -> probará el fallback)
+    "http://185.199.229.156:7492",
 ]
 
 def limpiar_precio(texto_precio: str) -> float:
-    """Convierte '1.249,90 €' o '159,95€' en un número float limpio (1249.90)."""
+    """Convierte '1.249,90 €' o '599.99' en un float limpio."""
     if not texto_precio:
         return 0.0
-    # Quitamos puntos de miles y cambiamos la coma decimal por punto
-    limpio = texto_precio.replace(".", "").replace(",", ".")
-    # Buscamos el primer número decimal con regex
+    texto_precio = str(texto_precio).strip()
+    # Si tiene coma y punto (ej. 1.249,90), quitamos punto de miles y cambiamos coma
+    if "," in texto_precio and "." in texto_precio:
+        limpio = texto_precio.replace(".", "").replace(",", ".")
+    elif "," in texto_precio:
+        limpio = texto_precio.replace(",", ".")
+    else:
+        limpio = texto_precio
+
     match = re.search(r"\d+(\.\d+)?", limpio)
     return float(match.group()) if match else 0.0
 
 def detectar_selectores(url: str):
-    """Devuelve la tienda y los selectores CSS de precio según la URL."""
+    """Devuelve el nombre de la tienda y sus selectores CSS de precio."""
     url_lower = url.lower()
     if "coolmod.com" in url_lower:
-        return "Coolmod", ["#normal-price", ".product-price", "[itemprop='price']"]
+        return "Coolmod", [
+            ".price-box .price",
+            "[data-price-type='finalPrice']",
+            ".product-info-price .price",
+            ".final-price",
+            "#normal-price",
+            "[itemprop='price']"
+        ]
     elif "neobyte.es" in url_lower:
-        return "Neobyte", [".current-price-value", ".product-price", "[itemprop='price']"]
+        return "Neobyte", [
+            ".current-price-value",
+            ".product-price",
+            "[itemprop='price']"
+        ]
     elif "pccomponentes.com" in url_lower:
-        return "PcComponentes", ["#pdp-price-current-integer", "[data-e2e='price-current']", ".precioMain"]
+        return "PcComponentes", [
+            "#pdp-price-current-integer",
+            "[data-e2e='price-current']",
+            ".precioMain"
+        ]
     else:
-        return "Desconocida", ["[itemprop='price']", ".price"]
+        return "Otra Tienda", ["[itemprop='price']", ".price"]
 
 def extraer_producto(url: str, usar_proxy: bool = True) -> dict:
     tienda, selectores = detectar_selectores(url)
     print(f"\n🔍 Analizando [{tienda}]: {url}")
 
-    # Configuramos los intentos: primero con proxy (si está activo), luego directo (None)
     intentos = (PROXIES_PRUEBA + [None]) if usar_proxy else [None]
 
     with sync_playwright() as p:
@@ -52,19 +78,20 @@ def extraer_producto(url: str, usar_proxy: bool = True) -> dict:
                     locale="es-ES"
                 )
                 page = context.new_page()
-                
-                # Aplicamos modo Stealth para evadir detección antibot (clave para PcComponentes)
-                stealth_sync(page)
 
-                # Optimizamos velocidad bloqueando imágenes y fuentes innecesarias
+                if USAR_NUEVO_STEALTH:
+                    Stealth().apply_stealth_sync(page)
+                else:
+                    stealth_sync(page)
+
+                # Bloqueamos imágenes y fuentes para acelerar la carga
                 page.route("**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2}", lambda route: route.abort())
 
-                # Timeout corto (8s) si usamos proxy para no perder tiempo si está muerto
                 timeout_ms = 8000 if proxy_actual else 20000
                 page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
-                page.wait_for_timeout(2500)  # Pequeña pausa para que cargue el JS del precio
+                page.wait_for_timeout(2500)
 
-                # Probamos los selectores de esa tienda hasta encontrar el precio
+                # 1. Intento principal: Selectores CSS específicos de la tienda
                 precio_num = 0.0
                 for selector in selectores:
                     elemento = page.locator(selector).first
@@ -74,9 +101,23 @@ def extraer_producto(url: str, usar_proxy: bool = True) -> dict:
                         if precio_num > 0:
                             break
 
-                # Comprobamos si hay botón de compra o texto de stock
-                contenido_html = page.content().lower()
-                sin_stock = any(palabra in contenido_html for palabra in ["sin stock", "agotado", "no disponible"])
+                # 2. Plan B: Meta tags de OpenGraph / Schema.org
+                if precio_num == 0.0:
+                    meta_precio = page.locator("meta[property='product:price:amount'], meta[itemprop='price']").first
+                    if meta_precio.count() > 0:
+                        precio_num = limpiar_precio(meta_precio.get_attribute("content") or "")
+
+                # 3. Plan C: Datos estructurados JSON-LD embebidos para Google Shopping
+                if precio_num == 0.0:
+                    match_json = re.search(r'"price"\s*:\s*"?(\d+(?:\.\d+)?)"?', page.content())
+                    if match_json:
+                        precio_num = float(match_json.group(1))
+
+                # Comprobación precisa de stock buscando el botón principal de compra
+                boton_compra = page.locator(
+                    "button:has-text('Añadir'), button:has-text('Comprar'), #add-to-cart, .add-to-cart"
+                ).first
+                en_stock = boton_compra.count() > 0
 
                 browser.close()
 
@@ -85,11 +126,11 @@ def extraer_producto(url: str, usar_proxy: bool = True) -> dict:
                         "exito": True,
                         "tienda": tienda,
                         "precio": precio_num,
-                        "en_stock": not sin_stock,
+                        "en_stock": en_stock,
                         "metodo": modo
                     }
                 else:
-                    print(f"   ⚠️ Página cargada pero no se encontró el selector de precio (posible bloqueo/captcha).")
+                    print(f"   ⚠️ Página cargada pero no se encontró el precio.")
 
             except Exception as e:
                 print(f"   ❌ Fallo en {modo}: {str(e).splitlines()[0]}")
@@ -100,13 +141,13 @@ def extraer_producto(url: str, usar_proxy: bool = True) -> dict:
 
 # --- BLOQUE DE PRUEBA ---
 if __name__ == "__main__":
-    # Pega aquí 3 URLs reales de productos (1 de Coolmod, 1 de Neobyte y 1 de PcComponentes)
     urls_test = [
-        "https://www.coolmod.com/samsung-990-pro-2tb-nvme-pcie-4-0-disco-duro-m-2/",
-        "https://www.neobyte.es/disco-duro-ssd-samsung-990-pro-2tb-nvme-m2-15195.html",
-        "https://www.pccomponentes.com/samsung-990-pro-2tb-ssd-pcie-40-nvme-m2"
+        "https://www.coolmod.com/msi-geforce-rtx-5060-ti-ventus-2x-oc-plus-8gb-gddr7-dlss4/",
+        "https://www.neobyte.es/pny-geforce-rtx-5060-ti-oc-dual-fan-8gb-gddr7-dlss4-tarjeta-grafica-28567.html",
+        "https://www.pccomponentes.com/tarjeta-grafica-inno3d-geforce-rtx-5060-ti-twin-x2-oc-8gb-gddr7-reflex-2-rtx-ai-dlss4"
     ]
 
+    # Ponemos usar_proxy=False para esta verificación rápida de selectores
     for link in urls_test:
-        resultado = extraer_producto(link, usar_proxy=True)
+        resultado = extraer_producto(link, usar_proxy=False)
         print(f"   ✅ RESULTADO: {resultado}")
